@@ -3,7 +3,6 @@ import express, {
   type Request,
   type Response,
   type ErrorRequestHandler,
-  type NextFunction
 } from "express";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";

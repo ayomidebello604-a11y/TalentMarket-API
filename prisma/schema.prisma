@@ -13,6 +13,7 @@ model players {
   position        String          @db.VarChar(3)
   ratings         Decimal         @db.Decimal
   contact_details String
+    description     String?
   users           users           @relation(fields: [player_id], references: [user_id], onDelete: Cascade, onUpdate: NoAction)
   scout_players   scout_players[]
 }

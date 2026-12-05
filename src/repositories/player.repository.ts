@@ -8,7 +8,12 @@ export type PlayerProfileReturnType = {
     contact_details: string;
     name?: string;
     email?: string;
+    description?:string | null
 };
+export type PlayerSearchResult = PlayerProfileReturnType & {
+    similarity: number;
+};
+
 
 export const getAllProfile = async (): Promise<PlayerProfileReturnType[]> => {
     const text = "SELECT * FROM players ORDER BY ratings DESC";
@@ -32,11 +37,19 @@ export const getAllProfile = async (): Promise<PlayerProfileReturnType[]> => {
 
 export const createPlayerProfile = async (
     playerId: string,
-    input: playerInput
+    input: playerInput,
+    embedding: number[]
 ): Promise<PlayerProfileReturnType> => {
-    const { position, ratings, contactDetails } = input;
-    const text = "INSERT INTO players (player_id, position, ratings, contact_details) VALUES ($1, $2, $3, $4) RETURNING *";
-    const values = [playerId, position, ratings, contactDetails];
+    const { position, ratings, contactDetails,description} = input;
+    const text = "INSERT INTO players (player_id, position, ratings, contact_details,description,embedding) VALUES ($1, $2, $3, $4, $5,$6::vector) RETURNING *";
+ const values = [
+    playerId,
+    position,
+    ratings,
+    contactDetails,
+    description ?? null,
+    `[${embedding.join(",")}]`
+];
     const result = await pool.query<PlayerProfileReturnType>(text, values);
     return result.rows[0];
 };
@@ -60,19 +73,14 @@ export const getPlayerProfileById = async (playerId: string): Promise<PlayerProf
 };
 
 export const getPlayerProfileByName = async (name: string): Promise<PlayerProfileReturnType | null> => {
-    const userText = "SELECT user_id, name, email FROM users WHERE name ILIKE $1";
-    const userResult = await pool.query<{ user_id: string; name: string; email: string }>(userText, [`%${name}%`]);
-    const user = userResult.rows[0];
-    if (!user) return null;
-
-    const player = await getPlayerProfileById(user.user_id);
-    if (!player) return null;
-
-    return {
-        ...player,
-        name: user.name,
-        email: user.email,
-    };
+    const text = `SELECT players.*, users.name, users.email
+        FROM players
+        JOIN users ON users.user_id = players.player_id
+        WHERE users.name ILIKE $1
+        ORDER BY players.ratings DESC
+        LIMIT 1`;
+    const result = await pool.query<PlayerProfileReturnType>(text, [`%${name}%`]);
+    return result.rows[0] ?? null;
 };
 
 export const getPlayersByPosition = async (position: string): Promise<PlayerProfileReturnType[]> => {
@@ -96,12 +104,37 @@ export const getPlayersByPosition = async (position: string): Promise<PlayerProf
     return playersWithUser;
 };
 
+
+export const semanticPlayerSearch = async (
+    embedding: number[]
+): Promise<PlayerSearchResult[]> => {
+    const text = `
+        SELECT
+            players.player_id,
+            users.name,
+            players.position,
+            players.ratings,
+            players.contact_details,
+            players.description,
+            1 - (players.embedding <=> $1::vector) AS similarity
+        FROM players
+        JOIN users ON users.user_id = players.player_id
+        WHERE players.embedding IS NOT NULL
+        ORDER BY players.embedding <=> $1::vector
+        LIMIT 10
+    `;
+    const values = [`[${embedding.join(",")}]`];
+    const result = await pool.query<PlayerSearchResult>(text, values);
+    return result.rows;
+};
+
 export const updatePlayerProfile = async (
     input: updatePlayerInput,
-    playerId: string
+    playerId: string,
+    embedding?: number[]
 ): Promise<PlayerProfileReturnType | null> => {
     const updates: string[] = [];
-    const values: (string | number)[] = [];
+    const values: (string | number | null)[] = [];
     let paramIndex = 1;
 
     if (input.position !== undefined) {
@@ -115,6 +148,14 @@ export const updatePlayerProfile = async (
     if (input.contactDetails !== undefined) {
         updates.push(`contact_details = $${paramIndex++}`);
         values.push(input.contactDetails);
+    }
+    if (input.description !== undefined) {
+        updates.push(`description = $${paramIndex++}`);
+        values.push(input.description);
+    }
+    if (embedding !== undefined) {
+        updates.push(`embedding = $${paramIndex++}::vector`);
+        values.push(`[${embedding.join(",")}]`);
     }
 
     if (updates.length === 0) {

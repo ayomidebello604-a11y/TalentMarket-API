@@ -6,10 +6,12 @@ import {
     getPlayerByNameService,
     getPlayersByPositionService,
     updatePlayerProfileService, 
-    deletePlayerProfileService 
+    deletePlayerProfileService, 
+    semanticPlayerSearchService
 } from "../services/player.service.ts";
 import type { playerInput, updatePlayerInput } from "../schemas/user.schema.ts";
 import { isUuid } from "../middlewares/uuid.validation.ts";
+import { findUserById } from "../repositories/auth.repository.ts";
 
 export const getAllPlayers = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -33,13 +35,19 @@ export const createPlayerProfile = async (req: Request, res: Response, next: Nex
         }
 
         const input = req.validatedPlayerInput as playerInput;
+        const user =  await findUserById(playerId)
+
+        if (!user) {
+    return res.status(404).json({ message: "User not found" });
+}
 
         const existingPlayer = await getPlayerByIdService(playerId);
         if (existingPlayer) {
             return res.status(409).json({ message: "Player profile already exists" });
         }
+      
 
-        const player = await createPlayerProfileService(playerId, input);
+        const player = await createPlayerProfileService(playerId, input,user.name);
         if (!player) {
             return res.status(400).json({ message: "Failed to create player profile" });
         }
@@ -94,6 +102,20 @@ export const updatePlayerProfile = async (req: Request, res: Response, next: Nex
         next(error);
     } 
 };
+
+
+export const searchPlayer = async (req: Request,res:Response,next:NextFunction) => {
+    try{
+       const q = req.query.q;
+       if(typeof q !== "string" || q.trim() === "") {
+        return res.status(400).json({message:"Search query is required"})
+       }
+       const result = await semanticPlayerSearchService(q.trim())
+       return res.status(200).json(result)
+    } catch(error) {
+        next(error)
+    }
+}
 
 export const deletePlayerProfile = async (req: Request, res: Response, next: NextFunction) => {
     try {

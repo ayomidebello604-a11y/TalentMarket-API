@@ -10,7 +10,8 @@ import {
     getPlayerByName,
     getPlayersByPosition,
     updatePlayerProfile, 
-    deletePlayerProfile 
+    deletePlayerProfile,
+    searchPlayer
 } from "../controllers/player.controller.ts";
 
 const playerRouter = Router();
@@ -21,6 +22,7 @@ playerRouter.get("/", getAllPlayers);
 playerRouter.post("/", validatePlayerInput, createPlayerProfile);
 playerRouter.get("/name", getPlayerByName);
 playerRouter.get("/position", getPlayersByPosition);
+playerRouter.get("/search", searchPlayer);
 playerRouter.put("/", validatingUpdatePlayerInput, updatePlayerProfile);
 playerRouter.delete("/", authorizeRoles("admin","player"), deletePlayerProfile);
 

@@ -195,6 +195,25 @@ describe("GET /api/players/name", () => {
     });
   });
 
+  it("finds a matching player even when a non-player has the same name fragment", async () => {
+    const viewer = await createUser({ userType: "scout" });
+    await createUser({ userType: "scout", name: "Alex Scout" });
+    const player = await createUser({ userType: "player", name: "Alex Morgan" });
+    await createPlayerProfile(player, { position: "fwd" });
+
+    const res = await api()
+      .get("/api/players/name")
+      .query({ name: "Alex" })
+      .set("Authorization", bearer(viewer.token));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      player_id: player.id,
+      name: "Alex Morgan",
+      position: "fwd",
+    });
+  });
+
   it("requires the name query", async () => {
     const viewer = await createUser({ userType: "scout" });
 

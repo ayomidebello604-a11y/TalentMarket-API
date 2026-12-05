@@ -142,6 +142,8 @@ const runWithRedisTimeout = async <T>(
         controller.abort();
     }, REDIS_TIMEOUT_MS);
 
+
+    
     try {
         return await operation(controller.signal);
     } finally {

@@ -137,7 +137,8 @@ export async function resetState(): Promise<void> {
     `%${TEST_EMAIL_DOMAIN}`,
   ]);
   const limiterKeys = await Redis.keys("rl:*");
-  await Redis.del([PLAYERS_CACHE_KEY, ...limiterKeys]);
+  const searchCacheKeys = await Redis.keys("talentmarket:players:search:*");
+  await Redis.del([PLAYERS_CACHE_KEY, ...limiterKeys, ...searchCacheKeys]);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jwtVerify } from "jose";
 import { pool } from "../../src/config/database.ts";
 import {
@@ -14,15 +14,25 @@ import {
   useIntegrationLifecycle,
 } from "../helpers/integration.ts";
 
-// Google is the only external service: the real OAuth2Client never runs.
+// Google and Gemini embeddings are external services: never hit real APIs in tests.
 const googleMock = vi.hoisted(() => ({
   generateAuthUrl: vi.fn(),
   getToken: vi.fn(),
   verifyIdToken: vi.fn(),
 }));
+const embeddingMock = vi.hoisted(() => ({
+  generateEmbedding: vi.fn(),
+}));
 vi.mock("../../src/config/google-oauth.ts", () => ({ googleClient: googleMock }));
+vi.mock("../../src/services/embedding.service.ts", () => embeddingMock);
 
 useIntegrationLifecycle();
+
+beforeEach(() => {
+  embeddingMock.generateEmbedding.mockResolvedValue(
+    Array.from({ length: 768 }, () => 0.1),
+  );
+});
 
 const sha256 = (value: string): string =>
   createHash("sha256").update(value).digest("hex");

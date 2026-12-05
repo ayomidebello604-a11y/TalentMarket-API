@@ -5,7 +5,7 @@ name: talentmarket-test
 
 services:
   postgres-test:
-    image: postgres:18
+    image: pgvector/pgvector:pg18
     container_name: talentmarket-postgres-test
     environment:
       POSTGRES_USER: postgres

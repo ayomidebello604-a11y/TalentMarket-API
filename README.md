@@ -31,9 +31,10 @@ It supports:
 - Player and scout profile management.
 - Scout-player relationship management.
 - Input validation using Zod, including UUID validation of route parameters.
-- PostgreSQL database integration.
+- PostgreSQL database integration with `pgvector` for semantic vector similarity search.
+- Google GenAI (`@google/genai`) embeddings (`768` dimensions) generated for player profiles and search queries.
 - Prisma ORM for selected database operations.
-- Redis caching for player listings.
+- Redis caching for player listings and semantic search results (with `1000ms` `AbortController` timeouts and `SCAN`-based cache invalidation).
 - Redis-backed request rate limiting.
 - Asynchronous background email job queue (BullMQ) and transactional emails (Resend) for user registration welcome emails and admin notifications.
 - Security headers using Helmet.
@@ -49,8 +50,9 @@ It supports:
 | TypeScript | Static typing and application development |
 | Node.js | JavaScript runtime |
 | Express 5 | REST API framework |
-| PostgreSQL | Primary relational database |
+| PostgreSQL | Primary relational database (`pgvector` for vector similarity search) |
 | `pg` | PostgreSQL connection pooling and parameterized queries |
+| Google GenAI (`@google/genai`) | Text embedding generation (`768`-dim vectors) for semantic player search |
 | Prisma 7 | ORM for selected database operations |
 | `@prisma/adapter-pg` | PostgreSQL adapter for Prisma |
 | Redis | Caching, cache invalidation and rate-limit storage |
@@ -100,6 +102,9 @@ TalentMarket-API/
 │   │   ├── scout.controller.ts
 │   │   └── scout-player.controller.ts
 │   │
+│   ├── docs/
+│   │   └── architecture.md
+│   │
 │   ├── errors/
 │   │   └── AppError.ts
 │   │
@@ -108,12 +113,13 @@ TalentMarket-API/
 │   │
 │   ├── middlewares/
 │   │   ├── auth.validation.ts
+│   │   ├── logger.middleware.ts
 │   │   ├── player.validation.ts
 │   │   ├── scout.validation.ts
 │   │   └── uuid.validation.ts
-│   │   └── logger.middleware.ts
 │   │
 │   ├── queues/
+│   │   ├── dead-letter.queue.ts
 │   │   └── email.queue.ts
 │   │
 │   ├── repositories/
@@ -136,7 +142,9 @@ TalentMarket-API/
 │   ├── services/
 │   │   ├── auth.service.ts
 │   │   ├── email.service.ts
+│   │   ├── embedding.service.ts
 │   │   ├── google-oauth.service.ts
+│   │   ├── player-search.service.ts
 │   │   ├── player.service.ts
 │   │   ├── scout.service.ts
 │   │   └── scout-player.service.ts
@@ -214,6 +222,39 @@ Response to Client
 - **Config:** Initialize external services, database connections, and security settings.
 - **Utils:** Provide reusable functionality such as JWT generation, password hashing, and cache invalidation.
 
+### Semantic Search & Caching Architecture
+
+Semantic player discovery (`GET /api/players/search?q=...`) combines **Redis query caching**, **Google Gemini embeddings**, and **PostgreSQL `pgvector` cosine similarity**:
+
+```mermaid
+flowchart TD
+    A[Client: GET /api/players/search?q=...] --> B[verifyUserToken Middleware]
+    B --> C[player.controller: searchPlayer]
+    C --> D[player.service: semanticPlayerSearchService]
+    D --> E["Normalize query -> cacheKey<br/>talentmarket:players:search:&lt;query&gt;"]
+    E --> F["Redis GET (1000ms AbortController timeout)"]
+    F -- Cache Hit (~9 ms) --> G[Return cached PlayerSearchResult&#91;&#93;]
+    F -- Cache Miss / Timeout --> H["Gemini Embedding API<br/>(generateEmbedding, 768 dims)"]
+    H --> I["PostgreSQL pgvector Search<br/>(JOIN users, ORDER BY embedding <=> $1::vector, LIMIT 10)"]
+    I --> J["Redis SETEX (TTL: 300s, 1000ms timeout)"]
+    J --> K[Return PlayerSearchResult&#91;&#93;]
+```
+
+1. **Profile Embedding Lifecycle:** On `POST /api/players` (and on `PUT /api/players` when `position` or `description` changes), the service builds a text summary (`Name`, `Position`, `Description`), generates a `768`-dimension vector via `src/services/embedding.service.ts`, and stores it in `players.embedding`.
+2. **Search Path:** `semanticPlayerSearchService` normalizes `query.trim().toLowerCase()`, checks Redis under `talentmarket:players:search:<normalizedQuery>` with a `1000ms` `AbortController` timeout, and on a miss generates a query embedding, runs a parameterized cosine-distance query (`1 - (players.embedding <=> $1::vector) AS similarity`) returning the top `10` players with `users.name`, and caches the result for `300` seconds.
+3. **Cache Invalidation:** Any player create, update, or delete calls `invalidateCache("talentmarket:players:all")`, which deletes `talentmarket:players:all` and scans Redis (`SCAN` with `MATCH talentmarket:players:search:*`) to clear stale search results.
+
+### 📊 Semantic Search Benchmark
+
+`semanticPlayerSearchService` instruments search latency with `performance.now()` (logging `embeddingGeneration`, `databaseSearch`, and `total` times on cache misses).
+
+| Scenario | Observed Latency | Execution Path |
+|---|---:|---|
+| **Warm Cache (Redis Hit)** | **9 ms** | `Redis GET` (`talentmarket:players:search:<query>`) returns serialized results directly, skipping Gemini embedding generation and PostgreSQL vector search |
+| **Cold Path (Cache Miss)** | External API + DB | Calls Google Gemini `embedContent` (`768`-dim vector), executes `pgvector` `<=>` similarity query (`LIMIT 10`), and writes to Redis (`TTL 300s`) |
+
+> Both Redis `GET` and `SETEX` calls are guarded by a `1000ms` `AbortController` timeout (`runWithRedisTimeout` + `Redis.withAbortSignal`), so a slow or unavailable cache degrades gracefully to PostgreSQL without blocking requests.
+
 ---
 
 ## 🗄️ Database Design
@@ -256,6 +297,8 @@ The `players` table stores additional information about football players.
 | `position` | Football position |
 | `ratings` | Player rating |
 | `contact_details` | Player contact information |
+| `description` | Optional scouting bio / play-style description (`10`–`1000` characters) |
+| `embedding` | `pgvector` vector column (`768` dimensions) used for semantic similarity search |
 
 Supported player positions:
 
@@ -457,6 +500,7 @@ Player-profile validation includes:
 - Supported football positions.
 - Integer ratings between 49 and 100.
 - Contact details between 11 and 30 characters.
+- Optional description between 10 and 1000 characters.
 
 Scout-profile validation requires contact details between 11 and 30 characters.
 
@@ -468,35 +512,29 @@ Route parameters named `id`, `scoutId` and `playerId` (and the `playerId` an adm
 
 ## ⚡ Redis Caching
 
-Redis is integrated to improve the performance of frequently requested player data.
-
-The application currently caches the result of retrieving all player profiles.
+Redis is integrated to improve the performance of frequently requested player data and semantic search queries.
 
 ### Cache Configuration
 
-| Property | Value |
-|---|---|
-| Cache key | `talentmarket:players:all` |
-| Expiration | 3600 seconds (1 hour) |
-| Cache storage | Redis |
-| Cached data | All player profiles |
+| Cache Target | Key Pattern | Expiration | Behavior |
+|---|---|---:|---|
+| All player profiles | `talentmarket:players:all` | `3600s` (1 hour) | Caches full player listing ordered by ratings |
+| Semantic search results | `talentmarket:players:search:<normalizedQuery>` | `300s` (5 minutes) | Caches top `10` similarity-ranked search results per normalized query (`9ms` warm-cache benchmark) |
 
 ### Caching Workflow
 
-When a client requests all player profiles:
+When a client requests all player profiles (`GET /api/players`) or performs a semantic search (`GET /api/players/search?q=...`):
 
-1. The service checks Redis for the cached result.
-2. If the cached data exists, it is returned without querying PostgreSQL.
-3. If the cache does not exist or a cache read fails, the service retrieves the data from PostgreSQL.
-4. The retrieved data is stored in Redis for subsequent requests.
+1. The service checks Redis for the cached result using a `1000ms` `AbortController` timeout (`Redis.withAbortSignal`).
+2. If the cached data exists, it is returned without calling Gemini or querying PostgreSQL.
+3. If the cache misses, times out, or fails, the service executes the database (and embedding, for search) operation.
+4. The retrieved data is written back to Redis with `SETEX` (also protected by a `1000ms` `AbortController` timeout).
 
 ### Cache Invalidation
 
-Whenever a player profile is successfully created, updated, or deleted, the corresponding cache entry is invalidated.
+Whenever a player profile is successfully created, updated, or deleted, `invalidateCache("talentmarket:players:all")` deletes `talentmarket:players:all` and uses Redis `SCAN` (`MATCH talentmarket:players:search:*`, `COUNT 100`) to purge all cached semantic search queries.
 
-This ensures that subsequent requests retrieve updated player information rather than outdated cached data.
-
-Redis operations use timeout handling to prevent individual cache requests from waiting indefinitely.
+This ensures that subsequent listings and semantic searches reflect updated player data rather than stale cache entries.
 
 **Note:** Redis is currently initialized during application startup. A running Redis instance is therefore required for the current startup configuration.
 
@@ -582,6 +620,10 @@ GOOGLE_CALLBACK_URL=http://localhost:3000/api/users/google/callback
 RESEND_API_KEY=re_your_resend_api_key
 RESEND_FROM_EMAIL=onboarding@yourdomain.com
 ADMIN_EMAIL=admin@yourdomain.com
+
+# Google Gemini Embeddings (Semantic Search)
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_EMBEDDING_MODEL=gemini-embedding-2
 ```
 
 Replace the example values with your actual configuration.
@@ -593,6 +635,7 @@ Replace the example values with your actual configuration.
 - `REDIS_URL` specifies the Redis connection.
 - `JWT_SECRET` is used to sign and verify access tokens.
 - `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, and `ADMIN_EMAIL` are used by the email service when sending welcome emails and admin registration notifications.
+- `GEMINI_API_KEY` and `GEMINI_EMBEDDING_MODEL` are used by `@google/genai` to generate `768`-dimension player and query embeddings.
 - Google OAuth credentials are required only when using Google authentication.
 - Never commit your `.env` file or expose your credentials publicly.
 
@@ -840,9 +883,10 @@ All player endpoints require authentication.
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/` | Retrieve all player profiles |
-| POST | `/` | Create a player profile |
+| POST | `/` | Create a player profile (generates embedding) |
 | GET | `/name?name=Victor` | Search players by name |
 | GET | `/position?position=fwd` | Filter players by position |
+| GET | `/search?q=...` | Semantic natural-language player search (top 10 by similarity) |
 | PUT | `/` | Update the authenticated user's player profile |
 | DELETE | `/` | Delete a player profile |
 
@@ -858,9 +902,12 @@ Request body:
 {
   "position": "fwd",
   "ratings": 88,
-  "contactDetails": "+2348012345678"
+  "contactDetails": "+2348012345678",
+  "description": "Fast striker with clinical finishing, intelligent off-the-ball runs, and strong aerial presence."
 }
 ```
+
+`description` is optional (`10`–`1000` characters). Upon creation, the API generates a `768`-dimension embedding from the player's name, position, and description, stores it in PostgreSQL, and invalidates player listing and search caches.
 
 The player ID is obtained from the authenticated user's access token. A second profile for the same user returns `409`.
 
@@ -893,6 +940,43 @@ fwd
 
 The `position` query is required. Returns `404` when no player matches.
 
+#### Semantic Player Search
+
+**GET** `/api/players/search?q=fast%20striker%20with%20excellent%20finishing`
+
+Requires an `Authorization: Bearer YOUR_ACCESS_TOKEN` header.
+
+Query parameters:
+
+| Parameter | Required | Description |
+|---|---|---|
+| `q` | Yes | Natural-language scouting query (must be a non-empty string) |
+
+Example request:
+
+```bash
+curl -X GET "http://localhost:3000/api/players/search?q=fast%20striker%20with%20excellent%20finishing" \
+  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+```
+
+Example `200 OK` response (returns up to `10` players ordered by cosine similarity):
+
+```json
+[
+  {
+    "player_id": "98899121-a3f9-489b-97e8-0bd35989b7a1",
+    "name": "Adewale Ogunleye",
+    "position": "mid",
+    "ratings": "84",
+    "contact_details": "+2348012345678",
+    "description": "Explosive left winger with blistering pace, sharp one-on-one dribbling, and pinpoint crosses from the byline.",
+    "similarity": 0.6703669618685336
+  }
+]
+```
+
+Missing or blank `q` returns `400` (`{ "message": "Search query is required" }`).
+
 #### Update Player Profile
 
 **PUT** `/api/players`
@@ -902,11 +986,12 @@ Request body:
 ```json
 {
   "ratings": 92,
-  "contactDetails": "+2348099887766"
+  "contactDetails": "+2348099887766",
+  "description": "Two-footed forward with high pressing work rate and sharp penalty-box movement."
 }
 ```
 
-All profile fields are optional during updates.
+All profile fields are optional during updates. If `position` or `description` is updated, the player's embedding is regenerated and cached player/search entries are invalidated.
 
 The operation updates the authenticated user's profile. Returns `404` when the user has no profile.
 
@@ -1104,6 +1189,10 @@ The application currently uses the following configuration:
 | Access-token lifetime | 20 minutes |
 | Refresh-token lifetime | 24 hours |
 | Player cache lifetime | 3600 seconds |
+| Semantic search cache lifetime | 300 seconds |
+| Redis command timeout | 1000 ms |
+| Semantic search result limit | 10 |
+| Embedding dimensionality | 768 |
 | Login rate limit | 100 requests / 15 minutes |
 | Registration rate limit | 50 requests / 30 minutes |
 
@@ -1196,8 +1285,9 @@ For refresh and logout operations, ensure your API client maintains the refresh-
 - PostgreSQL is the primary database.
 - Both parameterized SQL queries and Prisma 7 are used for database operations.
 - Prisma is currently applied to scout-profile CRUD operations.
-- Redis is used to cache the all-player listing, store rate-limit counters, and back BullMQ job queues.
-- Cache invalidation is performed after successful player-profile mutations.
+- Redis is used to cache the all-player listing and semantic search results (with `1000ms` `AbortController` timeouts), store rate-limit counters, and back BullMQ job queues.
+- Cache invalidation clears `talentmarket:players:all` and scans `talentmarket:players:search:*` keys after successful player-profile mutations.
+- Semantic search uses Google Gemini embeddings (`768` dimensions) and PostgreSQL `pgvector` cosine distance (`<=>`) to return the top `10` matching players.
 - User registration enqueues `welcome-email` and `adminNotification` background jobs processed by `welcomeEmailWorker` and delivered via Resend.
 - Google OAuth supports both player and scout account types.
 - Refresh tokens are hashed before being stored in the database.

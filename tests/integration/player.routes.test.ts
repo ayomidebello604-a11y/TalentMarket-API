@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { pool } from "../../src/config/database.ts";
 import { Redis } from "../../src/config/redis.ts";
 import {
@@ -12,7 +12,18 @@ import {
   useIntegrationLifecycle,
 } from "../helpers/integration.ts";
 
+const embeddingMock = vi.hoisted(() => ({
+  generateEmbedding: vi.fn(),
+}));
+vi.mock("../../src/services/embedding.service.ts", () => embeddingMock);
+
 useIntegrationLifecycle();
+
+beforeEach(() => {
+  embeddingMock.generateEmbedding.mockResolvedValue(
+    Array.from({ length: 768 }, () => 0.1),
+  );
+});
 
 const validProfile = {
   position: "fwd",
@@ -513,5 +524,54 @@ describe("DELETE /api/players", () => {
 
     expect(res.status).toBe(400);
     expect(res.body).toEqual({ message: "Invalid playerId: must be a valid UUID" });
+  });
+});
+
+describe("GET /api/players/search", () => {
+  it("requires an access token", async () => {
+    const res = await api().get("/api/players/search").query({ q: "fast striker" });
+
+    expect(res.status).toBe(401);
+  });
+
+  it("answers 400 when the q query is missing or blank", async () => {
+    const viewer = await createUser({ userType: "scout" });
+
+    const res = await api()
+      .get("/api/players/search")
+      .query({ q: "   " })
+      .set("Authorization", bearer(viewer.token));
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ message: "Search query is required" });
+  });
+
+  it("returns matching players ordered by similarity and caches the results", async () => {
+    const viewer = await createUser({ userType: "scout" });
+    const striker = await createUser({ userType: "player", name: "Victor Striker" });
+    await api()
+      .post("/api/players")
+      .set("Authorization", bearer(striker.token))
+      .send({
+        ...validProfile,
+        description: "Explosive striker with clinical finishing in the box.",
+      });
+
+    const res = await api()
+      .get("/api/players/search")
+      .query({ q: "fast striker" })
+      .set("Authorization", bearer(viewer.token));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(res.body[0]).toMatchObject({
+      player_id: striker.id,
+      name: "Victor Striker",
+      position: "fwd",
+    });
+    expect(typeof res.body[0].similarity).toBe("number");
+
+    const cached = await Redis.get("talentmarket:players:search:fast striker");
+    expect(JSON.parse(cached!)).toEqual(res.body);
   });
 });

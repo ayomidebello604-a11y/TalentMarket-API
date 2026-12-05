@@ -2,11 +2,15 @@
 -- Derived from `pg_dump --schema-only` of the application database (PostgreSQL 18).
 -- Applied automatically by tests/setup/global-setup.ts to an EMPTY test database only.
 
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE TABLE public.players (
     player_id uuid NOT NULL,
     "position" character varying(3) NOT NULL,
     ratings numeric NOT NULL,
     contact_details text NOT NULL,
+    description text,
+    embedding vector(768),
     CONSTRAINT players_position_check CHECK ((("position")::text = ANY ((ARRAY['gk'::character varying, 'def'::character varying, 'mid'::character varying, 'fwd'::character varying])::text[]))),
     CONSTRAINT players_ratings_check CHECK (((ratings >= (0)::numeric) AND (ratings <= (100)::numeric)))
 );

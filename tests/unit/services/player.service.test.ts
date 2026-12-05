@@ -6,9 +6,11 @@ import {
   getPlayerProfileById,
   getPlayerProfileByName,
   getPlayersByPosition,
+  semanticPlayerSearch,
   updatePlayerProfile,
 } from "../../../src/repositories/player.repository.ts";
 import type { PlayerProfileReturnType } from "../../../src/repositories/player.repository.ts";
+import { generateEmbedding } from "../../../src/services/embedding.service.ts";
 import {
   createPlayerProfileService,
   deletePlayerProfileService,
@@ -16,6 +18,7 @@ import {
   getPlayerByIdService,
   getPlayerByNameService,
   getPlayersByPositionService,
+  semanticPlayerSearchService,
   updatePlayerProfileService,
 } from "../../../src/services/player.service.ts";
 import { invalidateCache } from "../../../src/utils/invalidatecache.utils.ts";
@@ -33,12 +36,16 @@ vi.mock("../../../src/config/redis.ts", () => ({
 vi.mock(import("../../../src/utils/invalidatecache.utils.ts"), () => ({
   invalidateCache: vi.fn(),
 }));
+vi.mock(import("../../../src/services/embedding.service.ts"), () => ({
+  generateEmbedding: vi.fn(),
+}));
 vi.mock(import("../../../src/repositories/player.repository.ts"), () => ({
   getAllProfile: vi.fn(),
   createPlayerProfile: vi.fn(),
   getPlayerProfileById: vi.fn(),
   getPlayerProfileByName: vi.fn(),
   getPlayersByPosition: vi.fn(),
+  semanticPlayerSearch: vi.fn(),
   updatePlayerProfile: vi.fn(),
   deletePlayerProfile: vi.fn(),
 }));
@@ -65,6 +72,7 @@ const createInput = {
   contactDetails: "08012345678",
 } as const;
 
+const MOCK_EMBEDDING = [0.1, 0.2, 0.3];
 let consoleError: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
@@ -72,6 +80,7 @@ beforeEach(() => {
     get: redisMock.get,
     setEx: redisMock.setEx,
   });
+  vi.mocked(generateEmbedding).mockResolvedValue(MOCK_EMBEDDING);
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -145,10 +154,19 @@ describe("createPlayerProfileService", () => {
     const created = makePlayer();
     vi.mocked(createPlayerProfile).mockResolvedValue(created);
 
-    const result = await createPlayerProfileService(PLAYER_ID, createInput);
+    const result = await createPlayerProfileService(
+      PLAYER_ID,
+      createInput,
+      "Test Player",
+    );
 
     expect(result).toEqual(created);
-    expect(createPlayerProfile).toHaveBeenCalledWith(PLAYER_ID, createInput);
+    expect(generateEmbedding).toHaveBeenCalledOnce();
+    expect(createPlayerProfile).toHaveBeenCalledWith(
+      PLAYER_ID,
+      createInput,
+      MOCK_EMBEDDING,
+    );
     expect(invalidateCache).toHaveBeenCalledExactlyOnceWith(CACHE_KEY);
   });
 
@@ -159,9 +177,9 @@ describe("createPlayerProfileService", () => {
     );
     vi.mocked(createPlayerProfile).mockRejectedValue(duplicate);
 
-    await expect(createPlayerProfileService(PLAYER_ID, createInput)).rejects.toBe(
-      duplicate,
-    );
+    await expect(
+      createPlayerProfileService(PLAYER_ID, createInput, "Test Player"),
+    ).rejects.toBe(duplicate);
     expect(invalidateCache).not.toHaveBeenCalled();
   });
 });
@@ -200,33 +218,91 @@ describe("player lookups", () => {
 
 describe("updatePlayerProfileService", () => {
   it("updates the profile and invalidates the cached list", async () => {
+    const existing = makePlayer();
     const updated = makePlayer({ ratings: 90 });
+    vi.mocked(getPlayerProfileById).mockResolvedValue(existing);
     vi.mocked(updatePlayerProfile).mockResolvedValue(updated);
 
     const result = await updatePlayerProfileService({ ratings: 90 }, PLAYER_ID);
 
     expect(result).toEqual(updated);
-    expect(updatePlayerProfile).toHaveBeenCalledWith({ ratings: 90 }, PLAYER_ID);
+    expect(generateEmbedding).not.toHaveBeenCalled();
+    expect(updatePlayerProfile).toHaveBeenCalledWith(
+      { ratings: 90 },
+      PLAYER_ID,
+      undefined,
+    );
+    expect(invalidateCache).toHaveBeenCalledExactlyOnceWith(CACHE_KEY);
+  });
+
+  it("regenerates the embedding when position or description changes", async () => {
+    const existing = makePlayer();
+    const updated = makePlayer({ position: "mid" });
+    vi.mocked(getPlayerProfileById).mockResolvedValue(existing);
+    vi.mocked(updatePlayerProfile).mockResolvedValue(updated);
+
+    const result = await updatePlayerProfileService({ position: "mid" }, PLAYER_ID);
+
+    expect(result).toEqual(updated);
+    expect(generateEmbedding).toHaveBeenCalledOnce();
+    expect(updatePlayerProfile).toHaveBeenCalledWith(
+      { position: "mid" },
+      PLAYER_ID,
+      MOCK_EMBEDDING,
+    );
     expect(invalidateCache).toHaveBeenCalledExactlyOnceWith(CACHE_KEY);
   });
 
   it("returns null and keeps the cache when the player does not exist", async () => {
-    vi.mocked(updatePlayerProfile).mockResolvedValue(null);
+    vi.mocked(getPlayerProfileById).mockResolvedValue(null);
 
     const result = await updatePlayerProfileService({ ratings: 90 }, PLAYER_ID);
 
     expect(result).toBeNull();
+    expect(updatePlayerProfile).not.toHaveBeenCalled();
     expect(invalidateCache).not.toHaveBeenCalled();
   });
 
   it("propagates a database failure and keeps the cache", async () => {
     const failure = new Error("connection lost");
+    vi.mocked(getPlayerProfileById).mockResolvedValue(makePlayer());
     vi.mocked(updatePlayerProfile).mockRejectedValue(failure);
 
     await expect(
       updatePlayerProfileService({ ratings: 90 }, PLAYER_ID),
     ).rejects.toBe(failure);
     expect(invalidateCache).not.toHaveBeenCalled();
+  });
+});
+
+describe("semanticPlayerSearchService", () => {
+  it("returns cached search results on a cache hit", async () => {
+    const cached = [{ ...makePlayer(), similarity: 0.91 }];
+    redisMock.get.mockResolvedValue(JSON.stringify(cached));
+
+    const result = await semanticPlayerSearchService("  Fast Striker ");
+
+    expect(result).toEqual(cached);
+    expect(redisMock.get).toHaveBeenCalledWith("talentmarket:players:search:fast striker");
+    expect(generateEmbedding).not.toHaveBeenCalled();
+    expect(semanticPlayerSearch).not.toHaveBeenCalled();
+  });
+
+  it("generates an embedding, searches PostgreSQL, and caches results on a miss", async () => {
+    const matches = [{ ...makePlayer(), similarity: 0.85 }];
+    redisMock.get.mockResolvedValue(null);
+    vi.mocked(semanticPlayerSearch).mockResolvedValue(matches);
+
+    const result = await semanticPlayerSearchService("Clinical Finisher");
+
+    expect(result).toEqual(matches);
+    expect(generateEmbedding).toHaveBeenCalledWith("Clinical Finisher");
+    expect(semanticPlayerSearch).toHaveBeenCalledWith(MOCK_EMBEDDING);
+    expect(redisMock.setEx).toHaveBeenCalledWith(
+      "talentmarket:players:search:clinical finisher",
+      300,
+      JSON.stringify(matches),
+    );
   });
 });
 
